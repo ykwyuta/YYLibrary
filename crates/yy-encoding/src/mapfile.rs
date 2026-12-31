@@ -19,6 +19,7 @@
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -26,10 +27,11 @@ use crate::{Encoding, dbcs, ebcdic};
 
 /// 登録できる対応表の数の上限（メニューの項目数）。
 const MAX_MAPPINGS: usize = 32;
+const MAX_MAPPING_BYTES: usize = 16 * 1024 * 1024;
 
 /// 読み込んだ外部の対応表。
 pub struct Mapping {
-    name: &'static str,
+    name: String,
     /// 土台の文字コードの名前（説明用）
     base: String,
     path: Option<PathBuf>,
@@ -42,8 +44,8 @@ pub(crate) enum Kind {
 }
 
 impl Mapping {
-    pub fn name(&self) -> &'static str {
-        self.name
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// 読み込んだファイル。
@@ -66,7 +68,7 @@ impl Mapping {
 
 impl fmt::Debug for Mapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name)
+        f.write_str(&self.name)
     }
 }
 
@@ -94,7 +96,7 @@ pub fn mappings() -> Vec<&'static Mapping> {
 /// 名前で探す（大文字小文字、`-` `_` 空白の違いは無視）。
 pub(crate) fn find(name: &str) -> Option<&'static Mapping> {
     let key = normalize(name);
-    mappings().into_iter().find(|m| normalize(m.name) == key)
+    mappings().into_iter().find(|m| normalize(&m.name) == key)
 }
 
 fn normalize(name: &str) -> String {
@@ -109,12 +111,12 @@ fn normalize(name: &str) -> String {
 /// 対応表は終了まで使われるため、登録したものは解放しない。
 pub fn register(mapping: Mapping) -> Result<Encoding, String> {
     let mut reg = REGISTRY.write().map_err(|e| e.to_string())?;
-    let key = normalize(mapping.name);
-    let existing = reg.iter().position(|m| normalize(m.name) == key);
+    let key = normalize(&mapping.name);
+    let existing = reg.iter().position(|m| normalize(&m.name) == key);
     if existing.is_none() && reg.len() >= MAX_MAPPINGS {
         return Err(format!("対応表は {MAX_MAPPINGS} 個まで登録できます"));
     }
-    if Encoding::from_builtin_name(mapping.name).is_some() {
+    if Encoding::from_builtin_name(&mapping.name).is_some() {
         return Err(format!(
             "{}: 組み込みの文字コードと同じ名前です",
             mapping.name
@@ -140,9 +142,16 @@ pub fn load_dir(dir: &Path) -> Vec<String> {
     paths.sort();
     let mut errors = Vec::new();
     for path in paths {
-        let r = std::fs::read(&path)
+        let r = std::fs::File::open(&path)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| {
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(MAX_MAPPING_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                if bytes.len() > MAX_MAPPING_BYTES {
+                    return Err("対応表は 16 MiB までです".to_owned());
+                }
                 // UTF-8（BOM 付きも可）
                 let text =
                     String::from_utf8(bytes).map_err(|_| "UTF-8 で書いてください".to_owned())?;
@@ -166,7 +175,7 @@ fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
-    if s.is_empty() || !s.len().is_multiple_of(2) || s.len() > 6 {
+    if s.is_empty() || !s.len().is_multiple_of(2) || s.len() > 6 || !s.is_ascii() {
         return None;
     }
     (0..s.len())
@@ -197,6 +206,9 @@ fn parse_chars(s: &str) -> Option<(u32, u32)> {
 
 /// 対応表の内容を読む。`default_name` は `@name` がない場合の名前。
 pub fn parse(default_name: &str, text: &str) -> Result<Mapping, String> {
+    if text.len() > MAX_MAPPING_BYTES {
+        return Err("対応表は 16 MiB までです".to_owned());
+    }
     let mut name = default_name.to_owned();
     let mut base: Option<Encoding> = None;
     let mut shift: Option<(u8, u8)> = None;
@@ -287,7 +299,7 @@ pub fn parse(default_name: &str, text: &str) -> Result<Mapping, String> {
         None => String::new(),
     };
     Ok(Mapping {
-        name: Box::leak(name.to_owned().into_boxed_str()),
+        name: name.to_owned(),
         base,
         path: None,
         kind,
